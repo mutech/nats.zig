@@ -12,6 +12,7 @@
 //! Connection-scoped: Allocator, Io, Reader, Writer stored for lifetime.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
@@ -1295,6 +1296,9 @@ pub fn connect(
             callbackTaskFn,
             .{client},
         );
+        if (builtin.is_test) {
+            if (test_park_gate) |gate| gate.awaitParking(io);
+        }
 
         // Push initial connected event
         _ = eq.push(.{ .connected = {} });
@@ -1393,6 +1397,9 @@ fn callbackTaskFn(client: *Client) void {
         if (!queue.isEmpty()) continue;
         if (State.atomicLoad(&client.state) == .closed) break;
         if (client.event_queue == null) break;
+        if (builtin.is_test) {
+            if (test_park_gate) |gate| gate.parking(client.io);
+        }
         client.parkOnEvent(observed);
     }
 
@@ -2594,6 +2601,45 @@ fn parkOnEvent(self: *Client, observed: u32) void {
     defer _ = self.event_waiters.fetchSub(1, .monotonic);
     self.io.futexWait(u32, &self.event_seq.raw, observed) catch {};
 }
+
+/// Test-only ordering point between `connect` and the callback task, set only
+/// by the test "connect wakes a callback task parked before its initial
+/// events". The callback task reports that it has drained the queue,
+/// snapshotted `event_seq` and is about to park; `connect` waits for that
+/// before it queues its initial events. Outside a test build the variable is
+/// `void` and both uses are behind `builtin.is_test`, so they compile to
+/// nothing; in a test build the gate is null unless that test sets it.
+const ParkGate = struct {
+    /// 0 until the callback task is about to park, then 1.
+    state: std.atomic.Value(u32) = .init(0),
+    /// Upper bound for `awaitParking`, so a gate that is never reached fails
+    /// the test (`reached` stays false) instead of hanging `connect`.
+    timeout_ns: u64,
+
+    fn parking(gate: *ParkGate, io: Io) void {
+        gate.state.store(1, .seq_cst);
+        io.futexWake(u32, &gate.state.raw, std.math.maxInt(u32));
+    }
+
+    fn awaitParking(gate: *ParkGate, io: Io) void {
+        const start_ns = getNowNs(io);
+        while (gate.state.load(.seq_cst) == 0) {
+            const elapsed_ns = getNowNs(io) - start_ns;
+            if (elapsed_ns >= gate.timeout_ns) return;
+            io.futexWaitTimeout(u32, &gate.state.raw, 0, .{ .duration = .{
+                .raw = .fromNanoseconds(gate.timeout_ns - elapsed_ns),
+                .clock = .awake,
+            } }) catch return;
+        }
+    }
+
+    fn reached(gate: *const ParkGate) bool {
+        return gate.state.load(.seq_cst) != 0;
+    }
+};
+
+var test_park_gate: if (builtin.is_test) ?*ParkGate else void =
+    if (builtin.is_test) null else {};
 
 /// Flushes all buffered data and confirms server received it.
 ///
@@ -5671,4 +5717,82 @@ test "stats defaults" {
     try std.testing.expectEqual(@as(u64, 0), snap.bytes_out);
     try std.testing.expectEqual(@as(u32, 0), snap.reconnects);
     try std.testing.expectEqual(@as(u32, 0), snap.connects);
+}
+
+test "connect wakes a callback task parked before its initial events" {
+    // The callback task can park (queue drained, `event_seq` snapshotted)
+    // before `connect` queues the `connected` event. The test forces that
+    // order through `test_park_gate` and then requires `onConnect` within a
+    // bound. A fake server sends INFO and then stays silent, so no later
+    // event can wake the task in its place.
+    const allocator = std.testing.allocator;
+    var threaded: Io.Threaded = .init(allocator, .{ .environ = .empty });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const FakeServer = struct {
+        fn serve(sio: Io, server: *net.Server) !void {
+            const stream = try server.accept(sio);
+            defer stream.close(sio);
+            var wbuf: [256]u8 = undefined;
+            var w = stream.writer(sio, &wbuf);
+            try w.interface.writeAll("INFO {\"server_id\":\"wakeup-test\"," ++
+                "\"version\":\"2.11.0\",\"proto\":1,\"max_payload\":1048576}\r\n");
+            try w.interface.flush();
+            // Read and discard what the client sends until it closes.
+            var rbuf: [1024]u8 = undefined;
+            var r = stream.reader(sio, &rbuf);
+            _ = r.interface.discardRemaining() catch {};
+        }
+    };
+
+    const Handler = struct {
+        connects: std.atomic.Value(u32) = .init(0),
+        pub fn onConnect(self: *@This()) void {
+            _ = self.connects.fetchAdd(1, .seq_cst);
+        }
+    };
+
+    const listen_addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(
+        &url_buf,
+        "nats://127.0.0.1:{d}",
+        .{server.socket.address.getPort()},
+    );
+
+    var serve_future = try io.concurrent(FakeServer.serve, .{ io, &server });
+    defer serve_future.await(io) catch {};
+
+    var gate: ParkGate = .{ .timeout_ns = 5 * std.time.ns_per_s };
+    test_park_gate = &gate;
+    defer test_park_gate = null;
+
+    var handler: Handler = .{};
+    const client = try connect(allocator, io, url, .{
+        .event_handler = EventHandler.init(Handler, &handler),
+        .reconnect = false,
+    });
+    defer client.deinit();
+
+    // The order was forced: the task was about to park before connect queued.
+    try std.testing.expect(gate.reached());
+
+    const bound_ns = 2 * std.time.ns_per_s;
+    const start_ns = getNowNs(io);
+    while (handler.connects.load(.seq_cst) == 0) {
+        if (getNowNs(io) - start_ns >= bound_ns) {
+            std.debug.print(
+                "onConnect not dispatched within 2 s: the callback task " ++
+                    "parked before connect queued the connected event " ++
+                    "and was not woken (lost wake-up)\n",
+                .{},
+            );
+            return error.TestUnexpectedResult;
+        }
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 1), handler.connects.load(.seq_cst));
 }
