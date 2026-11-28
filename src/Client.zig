@@ -1420,7 +1420,7 @@ fn callbackTaskFn(client: *Client) void {
         if (State.atomicLoad(&client.state) == .closed) break;
         if (client.event_queue == null) break;
         if (builtin.is_test) {
-            if (test_park_gate) |gate| gate.parking(client.io);
+            if (test_park_gate) |gate| gate.parking(client.io, observed);
         }
         client.parkOnEvent(observed);
     }
@@ -2625,38 +2625,67 @@ fn parkOnEvent(self: *Client, observed: u32) void {
 }
 
 /// Test-only ordering point between `connect` and the callback task, set only
-/// by the test "connect wakes a callback task parked before its initial
-/// events". The callback task reports that it has drained the queue,
-/// snapshotted `event_seq` and is about to park; `connect` waits for that
-/// before it queues its initial events. Outside a test build the variable is
-/// `void` and both uses are behind `builtin.is_test`, so they compile to
-/// nothing; in a test build the gate is null unless that test sets it.
+/// by the tests "connect wakes a callback task parked before its initial
+/// events" and "deinit dispatches onClose once to a parked callback task".
+/// The callback task reports each time it has drained the queue, snapshotted
+/// `event_seq` and is about to park; `connect` waits for the first report
+/// before it queues its initial events, and a test can wait for the park that
+/// follows given events. Outside a test build the variable is `void` and both
+/// uses are behind `builtin.is_test`, so they compile to nothing; in a test
+/// build the gate is null unless one of those tests sets it.
 const ParkGate = struct {
-    /// 0 until the callback task is about to park, then 1.
-    state: std.atomic.Value(u32) = .init(0),
-    /// Upper bound for `awaitParking`, so a gate that is never reached fails
-    /// the test (`reached` stays false) instead of hanging `connect`.
+    /// Number of times the callback task has reached its park point.
+    parks: std.atomic.Value(u32) = .init(0),
+    /// The `event_seq` snapshot of the latest park.
+    observed_seq: std.atomic.Value(u32) = .init(0),
+    /// Upper bound for every wait on the gate, so a park that never comes
+    /// fails the test instead of hanging it (or `connect`).
     timeout_ns: u64,
 
-    fn parking(gate: *ParkGate, io: Io) void {
-        gate.state.store(1, .seq_cst);
-        io.futexWake(u32, &gate.state.raw, std.math.maxInt(u32));
+    fn parking(gate: *ParkGate, io: Io, observed: u32) void {
+        gate.observed_seq.store(observed, .seq_cst);
+        _ = gate.parks.fetchAdd(1, .seq_cst);
+        io.futexWake(u32, &gate.parks.raw, std.math.maxInt(u32));
     }
 
-    fn awaitParking(gate: *ParkGate, io: Io) void {
+    /// Waits until `done(gate, ctx)` holds, re-checking after every park;
+    /// false on timeout.
+    fn awaitUntil(gate: *ParkGate, io: Io, ctx: anytype, comptime done: fn (*ParkGate, @TypeOf(ctx)) bool) bool {
         const start_ns = getNowNs(io);
-        while (gate.state.load(.seq_cst) == 0) {
+        while (true) {
+            const parks = gate.parks.load(.seq_cst);
+            if (done(gate, ctx)) return true;
             const elapsed_ns = getNowNs(io) - start_ns;
-            if (elapsed_ns >= gate.timeout_ns) return;
-            io.futexWaitTimeout(u32, &gate.state.raw, 0, .{ .duration = .{
+            if (elapsed_ns >= gate.timeout_ns) return false;
+            io.futexWaitTimeout(u32, &gate.parks.raw, parks, .{ .duration = .{
                 .raw = .fromNanoseconds(gate.timeout_ns - elapsed_ns),
                 .clock = .awake,
-            } }) catch return;
+            } }) catch return false;
         }
     }
 
+    /// `connect`'s wait: the first park, before any event is queued.
+    fn awaitParking(gate: *ParkGate, io: Io) void {
+        _ = gate.awaitUntil(io, {}, struct {
+            fn done(g: *ParkGate, _: void) bool {
+                return g.reached();
+            }
+        }.done);
+    }
+
+    /// Waits for a park whose snapshot is the current `event_seq`: the task
+    /// has consumed every event pushed so far and is at its park point.
+    fn awaitParkedAfter(gate: *ParkGate, io: Io, client: *Client) bool {
+        return gate.awaitUntil(io, client, struct {
+            fn done(g: *ParkGate, c: *Client) bool {
+                return g.parks.load(.seq_cst) != 0 and
+                    g.observed_seq.load(.seq_cst) == c.event_seq.load(.seq_cst);
+            }
+        }.done);
+    }
+
     fn reached(gate: *const ParkGate) bool {
-        return gate.state.load(.seq_cst) != 0;
+        return gate.parks.load(.seq_cst) != 0;
     }
 };
 
@@ -5822,10 +5851,12 @@ test "connect wakes a callback task parked before its initial events" {
 }
 
 test "deinit dispatches onClose once to a parked callback task" {
-    // deinit detaches the event queue before it pushes `closed`, so the
-    // task's drain cannot read that event; onClose must still be dispatched,
-    // exactly once, before deinit returns. The gate makes sure the task has
-    // reached its park point before deinit.
+    // deinit detaches the event queue before it pushes `closed`. A task that
+    // is parked then leaves its loop and dispatches onClose on its exit path;
+    // only a task inside its drain loop would pop that `closed` event. Either
+    // way onClose must come exactly once, before deinit returns. The test
+    // lets the task dispatch connect's events and waits until it is back at
+    // its park point with nothing left to consume, then calls deinit.
     const allocator = std.testing.allocator;
     var threaded: Io.Threaded = .init(allocator, .{ .environ = .empty });
     defer threaded.deinit();
@@ -5864,9 +5895,17 @@ test "deinit dispatches onClose once to a parked callback task" {
         .event_handler = EventHandler.init(Handler, &handler),
         .reconnect = false,
     });
+    // Closes the client if an assertion below fails before the explicit
+    // deinit, so that the fake server's await (deferred above) returns.
+    var closed = false;
+    defer if (!closed) client.deinit();
+
     try std.testing.expect(gate.reached());
+    try std.testing.expect(gate.awaitParkedAfter(io, client));
+    try std.testing.expectEqual(@as(u32, 1), handler.connects.load(.seq_cst));
     try std.testing.expectEqual(@as(u32, 0), handler.closes.load(.seq_cst));
 
+    closed = true;
     client.deinit();
     try std.testing.expectEqual(@as(u32, 1), handler.closes.load(.seq_cst));
 }
