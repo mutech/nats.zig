@@ -918,8 +918,9 @@ event_queue_mutex: Io.Mutex = .init,
 /// Buffer backing the event queue.
 event_queue_buf: ?[]Event = null,
 /// Event-task eventcount. The callback task parks on this instead of a
-/// `Thread.yield` poll loop (which never yields to fibers on zio); `pushEvent`
-/// bumps it after enqueuing so events dispatch promptly with no idle spin.
+/// `Thread.yield` poll loop (which never yields to fibers on zio); every push
+/// bumps it after enqueuing (`enqueueEventLocked`, reached through `pushEvent`,
+/// `connect` and `deinit`) so events dispatch promptly with no idle spin.
 /// Same idiom and wraparound-safety as `pong_seq`.
 event_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 event_waiters: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -1344,7 +1345,10 @@ pub fn connect(
 }
 
 /// Push event to callback queue. Called by the reader task, by `drain` and
-/// `reconnect` on the caller's thread, and by any user code (it is pub).
+/// `reconnect` on the caller's thread, by `connect` for `discovered_servers`
+/// (a no-op there: the queue does not exist yet), and by any user code (it
+/// is pub). `connect`'s initial events and `deinit`'s `closed` do not come
+/// through here (see `event_queue`).
 /// Non-blocking, drops event if queue is full, or if the lock is contended
 /// while the calling task has a pending cancel.
 // REVIEWED(2025-03): Silent drop is intentional. Blocking
@@ -1414,7 +1418,8 @@ fn callbackTaskFn(client: *Client) void {
         // single-threaded zio `Thread.yield` does not yield to fibers, so the
         // producer (io_task) never runs and events stall. Snapshot the seq
         // after draining, re-check the predicate, then park (the nextRaw idiom);
-        // `pushEvent` bumps the seq so a racing push wakes us immediately.
+        // every push bumps the seq (`enqueueEventLocked`), so a racing push
+        // wakes us immediately.
         const observed = client.event_seq.load(.seq_cst);
         if (!queue.isEmpty()) continue;
         if (State.atomicLoad(&client.state) == .closed) break;
@@ -2605,8 +2610,8 @@ fn parkOnPong(self: *Client, observed: u32, deadline_ns: u64) error{Canceled}!vo
     };
 }
 
-/// Wake the event task parked on the event eventcount. Called by `pushEvent`
-/// after enqueuing. Same idiom as `signalPong`.
+/// Wake the event task parked on the event eventcount. Called only by
+/// `enqueueEventLocked`, after enqueuing. Same idiom as `signalPong`.
 fn signalEvent(self: *Client) void {
     _ = self.event_seq.fetchAdd(1, .seq_cst);
     if (self.event_waiters.load(.seq_cst) != 0) {
