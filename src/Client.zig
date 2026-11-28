@@ -5777,21 +5777,125 @@ test "stats defaults" {
     try std.testing.expectEqual(@as(u32, 0), snap.connects);
 }
 
+/// Test-only watchdog for the tests below: no wait in them may hang. Every
+/// wait has its own bound and message; the watchdog bounds the rest (a
+/// `connect`, `deinit` or the fake server's stop that does not return) and
+/// panics with the test's name and the phase it hung in, so the run fails
+/// with a message instead of hanging.
+const TestWatchdog = struct {
+    const Phase = enum(u8) {
+        setup,
+        connect,
+        await_on_connect,
+        await_park_before_deinit,
+        deinit,
+        stop_fake_server,
+    };
+
+    name: []const u8,
+    timeout_ns: u64,
+    phase: std.atomic.Value(Phase) = .init(.setup),
+    done: std.atomic.Value(u32) = .init(0),
+    future: Io.Future(void) = undefined,
+
+    fn start(w: *TestWatchdog, io: Io) !void {
+        w.future = try io.concurrent(run, .{ w, io });
+    }
+
+    fn stop(w: *TestWatchdog, io: Io) void {
+        w.done.store(1, .seq_cst);
+        io.futexWake(u32, &w.done.raw, std.math.maxInt(u32));
+        w.future.await(io);
+    }
+
+    fn enter(w: *TestWatchdog, phase: Phase) void {
+        w.phase.store(phase, .seq_cst);
+    }
+
+    fn run(w: *TestWatchdog, io: Io) void {
+        const start_ns = getNowNs(io);
+        while (w.done.load(.seq_cst) == 0) {
+            const elapsed_ns = getNowNs(io) - start_ns;
+            if (elapsed_ns >= w.timeout_ns) std.debug.panic(
+                "test \"{s}\" did not finish within {d} s: it hangs in " ++
+                    "phase {s}",
+                .{ w.name, w.timeout_ns / std.time.ns_per_s, @tagName(w.phase.load(.seq_cst)) },
+            );
+            io.futexWaitTimeout(u32, &w.done.raw, 0, .{ .duration = .{
+                .raw = .fromNanoseconds(w.timeout_ns - elapsed_ns),
+                .clock = .awake,
+            } }) catch {};
+        }
+    }
+};
+
 /// Test-only fake server: accepts one client, sends INFO, then reads and
 /// discards until the client closes. It never sends anything else, so the
-/// client's reader produces no event on its own.
-fn testServeSilent(io: Io, server: *net.Server) !void {
-    const stream = try server.accept(io);
-    defer stream.close(io);
-    var wbuf: [256]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll("INFO {\"server_id\":\"wakeup-test\"," ++
-        "\"version\":\"2.11.0\",\"proto\":1,\"max_payload\":1048576}\r\n");
-    try w.interface.flush();
-    var rbuf: [1024]u8 = undefined;
-    var r = stream.reader(io, &rbuf);
-    _ = r.interface.discardRemaining() catch {};
+/// client's reader produces no event on its own. `stop` cancels it, which
+/// ends a pending accept or read, so a test whose client never connected or
+/// never closed does not wait for it.
+const TestFakeServer = struct {
+    server: net.Server,
+    future: Io.Future(void),
+    url_buf: [64]u8,
+    url_len: usize,
+
+    fn start(f: *TestFakeServer, io: Io) !void {
+        const listen_addr = try net.IpAddress.parse("127.0.0.1", 0);
+        f.server = try listen_addr.listen(io, .{ .reuse_address = true });
+        errdefer f.server.deinit(io);
+        const printed = try std.fmt.bufPrint(
+            &f.url_buf,
+            "nats://127.0.0.1:{d}",
+            .{f.server.socket.address.getPort()},
+        );
+        f.url_len = printed.len;
+        f.future = try io.concurrent(serve, .{ io, &f.server });
+    }
+
+    fn url(f: *const TestFakeServer) []const u8 {
+        return f.url_buf[0..f.url_len];
+    }
+
+    fn stop(f: *TestFakeServer, io: Io) void {
+        f.future.cancel(io);
+        f.server.deinit(io);
+    }
+
+    fn serve(io: Io, server: *net.Server) void {
+        serveSilent(io, server) catch |err| switch (err) {
+            error.Canceled => {},
+            else => std.debug.print("fake server: {s}\n", .{@errorName(err)}),
+        };
+    }
+
+    fn serveSilent(io: Io, server: *net.Server) !void {
+        const stream = try server.accept(io);
+        defer stream.close(io);
+        var wbuf: [256]u8 = undefined;
+        var w = stream.writer(io, &wbuf);
+        try w.interface.writeAll("INFO {\"server_id\":\"wakeup-test\"," ++
+            "\"version\":\"2.11.0\",\"proto\":1,\"max_payload\":1048576}\r\n");
+        try w.interface.flush();
+        var rbuf: [1024]u8 = undefined;
+        var r = stream.reader(io, &rbuf);
+        _ = r.interface.discardRemaining() catch {
+            if (r.err) |e| return e;
+        };
+    }
+};
+
+/// Fails the test with `msg` when `ok` is false.
+fn testExpect(ok: bool, comptime msg: []const u8) !void {
+    if (ok) return;
+    std.debug.print(msg ++ "\n", .{});
+    return error.TestUnexpectedResult;
 }
+
+/// Bounds of the waits in the tests below.
+const test_wait_ns = 2 * std.time.ns_per_s;
+const test_gate_ns = 5 * std.time.ns_per_s;
+const test_watchdog_ns = 20 * std.time.ns_per_s;
 
 test "connect wakes a callback task parked before its initial events" {
     // The callback task can park (queue drained, `event_seq` snapshotted)
@@ -5804,6 +5908,13 @@ test "connect wakes a callback task parked before its initial events" {
     defer threaded.deinit();
     const io = threaded.io();
 
+    var watchdog: TestWatchdog = .{
+        .name = "connect wakes a callback task parked before its initial events",
+        .timeout_ns = test_watchdog_ns,
+    };
+    try watchdog.start(io);
+    defer watchdog.stop(io);
+
     const Handler = struct {
         connects: std.atomic.Value(u32) = .init(0),
         pub fn onConnect(self: *@This()) void {
@@ -5811,34 +5922,35 @@ test "connect wakes a callback task parked before its initial events" {
         }
     };
 
-    const listen_addr = try net.IpAddress.parse("127.0.0.1", 0);
-    var server = try listen_addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var url_buf: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(
-        &url_buf,
-        "nats://127.0.0.1:{d}",
-        .{server.socket.address.getPort()},
-    );
+    var fake: TestFakeServer = undefined;
+    try fake.start(io);
+    defer {
+        watchdog.enter(.stop_fake_server);
+        fake.stop(io);
+    }
 
-    var serve_future = try io.concurrent(testServeSilent, .{ io, &server });
-    defer serve_future.await(io) catch {};
-
-    var gate: ParkGate = .{ .timeout_ns = 5 * std.time.ns_per_s };
+    var gate: ParkGate = .{ .timeout_ns = test_gate_ns };
     test_park_gate = &gate;
     defer test_park_gate = null;
 
     var handler: Handler = .{};
-    const client = try connect(allocator, io, url, .{
+    watchdog.enter(.connect);
+    const client = try connect(allocator, io, fake.url(), .{
         .event_handler = EventHandler.init(Handler, &handler),
         .reconnect = false,
+        .connect_timeout_ns = test_wait_ns,
     });
-    defer client.deinit();
+    defer {
+        watchdog.enter(.deinit);
+        client.deinit();
+    }
 
     // The order was forced: the task was about to park before connect queued.
-    try std.testing.expect(gate.reached());
+    try testExpect(gate.reached(), "the callback task did not reach its " ++
+        "park point within 5 s, so connect queued without the forced order");
 
-    const bound_ns = 2 * std.time.ns_per_s;
+    watchdog.enter(.await_on_connect);
+    const bound_ns = test_wait_ns;
     const start_ns = getNowNs(io);
     while (handler.connects.load(.seq_cst) == 0) {
         if (getNowNs(io) - start_ns >= bound_ns) {
@@ -5867,6 +5979,13 @@ test "deinit dispatches onClose once to a parked callback task" {
     defer threaded.deinit();
     const io = threaded.io();
 
+    var watchdog: TestWatchdog = .{
+        .name = "deinit dispatches onClose once to a parked callback task",
+        .timeout_ns = test_watchdog_ns,
+    };
+    try watchdog.start(io);
+    defer watchdog.stop(io);
+
     const Handler = struct {
         connects: std.atomic.Value(u32) = .init(0),
         closes: std.atomic.Value(u32) = .init(0),
@@ -5878,39 +5997,42 @@ test "deinit dispatches onClose once to a parked callback task" {
         }
     };
 
-    const listen_addr = try net.IpAddress.parse("127.0.0.1", 0);
-    var server = try listen_addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    var url_buf: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(
-        &url_buf,
-        "nats://127.0.0.1:{d}",
-        .{server.socket.address.getPort()},
-    );
+    var fake: TestFakeServer = undefined;
+    try fake.start(io);
+    defer {
+        watchdog.enter(.stop_fake_server);
+        fake.stop(io);
+    }
 
-    var serve_future = try io.concurrent(testServeSilent, .{ io, &server });
-    defer serve_future.await(io) catch {};
-
-    var gate: ParkGate = .{ .timeout_ns = 5 * std.time.ns_per_s };
+    var gate: ParkGate = .{ .timeout_ns = test_gate_ns };
     test_park_gate = &gate;
     defer test_park_gate = null;
 
     var handler: Handler = .{};
-    const client = try connect(allocator, io, url, .{
+    watchdog.enter(.connect);
+    const client = try connect(allocator, io, fake.url(), .{
         .event_handler = EventHandler.init(Handler, &handler),
         .reconnect = false,
+        .connect_timeout_ns = test_wait_ns,
     });
     // Closes the client if an assertion below fails before the explicit
-    // deinit, so that the fake server's await (deferred above) returns.
+    // deinit.
     var closed = false;
-    defer if (!closed) client.deinit();
+    defer if (!closed) {
+        watchdog.enter(.deinit);
+        client.deinit();
+    };
 
-    try std.testing.expect(gate.reached());
-    try std.testing.expect(gate.awaitParkedAfter(io, client));
+    try testExpect(gate.reached(), "the callback task did not reach its " ++
+        "park point within 5 s, so connect queued without the forced order");
+    watchdog.enter(.await_park_before_deinit);
+    try testExpect(gate.awaitParkedAfter(io, client), "the callback task " ++
+        "did not come back to its park point within 5 s after connect's events");
     try std.testing.expectEqual(@as(u32, 1), handler.connects.load(.seq_cst));
     try std.testing.expectEqual(@as(u32, 0), handler.closes.load(.seq_cst));
 
     closed = true;
+    watchdog.enter(.deinit);
     client.deinit();
     try std.testing.expectEqual(@as(u32, 1), handler.closes.load(.seq_cst));
 }
