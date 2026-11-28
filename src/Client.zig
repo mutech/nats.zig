@@ -906,7 +906,12 @@ writer_task_future: ?Io.Future(void) = null,
 /// Producers never call `push` on it directly: they use `pushEvent`, which
 /// takes `event_queue_mutex` (one producer at a time) and wakes the callback
 /// task. A raw push leaves a parked task asleep (lost wake-up) and races the
-/// other producers. The only raw push is in `enqueueEventLocked`.
+/// other producers. The only raw push is in `enqueueEventLocked`. Two callers
+/// use that helper directly, under `lockUncancelable`: `connect` for its
+/// initial events (`pushEvent`'s cancelable lock could drop them, and
+/// `connected` must not be lost), and `deinit` for `closed` (it detaches the
+/// queue and pushes in one critical section; `pushEvent` drops events once the
+/// queue is detached).
 event_queue: ?*SpscQueue(Event) = null,
 /// Serializes event producers so the SPSC queue still sees a single writer.
 event_queue_mutex: Io.Mutex = .init,
@@ -1304,15 +1309,19 @@ pub fn connect(
             if (test_park_gate) |gate| gate.awaitParking(io);
         }
 
-        // Queue the initial events through pushEvent: the callback task may
-        // already be parked on `event_seq`, and the reader may push
-        // concurrently, so these need the mutex and the wake-up like every
-        // other event.
-        client.pushEvent(.{ .connected = {} });
+        // Queue the initial events like every other event, under the mutex
+        // and with the wake-up: the callback task may already be parked on
+        // `event_seq`, and the reader may push concurrently. Not pushEvent:
+        // its lock is cancelable and drops the event when it fails (contended
+        // while the caller has a pending cancel); `connected` must reach
+        // onConnect. The lock is held only for the pushes.
+        client.event_queue_mutex.lockUncancelable(io);
+        defer client.event_queue_mutex.unlock(io);
+        client.enqueueEventLocked(eq, .{ .connected = {} });
 
         // Push socket option warnings (non-fatal, performance impact)
         if (!client.tcp_nodelay_set) {
-            client.pushEvent(.{
+            client.enqueueEventLocked(eq, .{
                 .err = .{
                     .err = events_mod.Error.TcpNoDelayFailed,
                     .msg = null,
@@ -1320,7 +1329,7 @@ pub fn connect(
             });
         }
         if (!client.tcp_rcvbuf_set and opts.tcp_rcvbuf > 0) {
-            client.pushEvent(.{
+            client.enqueueEventLocked(eq, .{
                 .err = .{
                     .err = events_mod.Error.TcpRcvBufFailed,
                     .msg = null,
@@ -1334,8 +1343,10 @@ pub fn connect(
     return client;
 }
 
-/// Push event to callback queue (called by io_task).
-/// Non-blocking, drops event if queue is full.
+/// Push event to callback queue. Called by the reader task, by `drain` and
+/// `reconnect` on the caller's thread, and by any user code (it is pub).
+/// Non-blocking, drops event if queue is full, or if the lock is contended
+/// while the calling task has a pending cancel.
 // REVIEWED(2025-03): Silent drop is intentional. Blocking
 // would stall the io_task hot path. Users can monitor via
 // subscription dropped_msgs counters.
