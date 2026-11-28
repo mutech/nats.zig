@@ -903,6 +903,10 @@ writer_task_future: ?Io.Future(void) = null,
 // Event callback infrastructure
 /// Event queue for io_task -> callback_task communication.
 /// SpscQueue for non-blocking push from io_task hot path.
+/// Producers never call `push` on it directly: they use `pushEvent`, which
+/// takes `event_queue_mutex` (one producer at a time) and wakes the callback
+/// task. A raw push leaves a parked task asleep (lost wake-up) and races the
+/// other producers. The only raw push is in `enqueueEventLocked`.
 event_queue: ?*SpscQueue(Event) = null,
 /// Serializes event producers so the SPSC queue still sees a single writer.
 event_queue_mutex: Io.Mutex = .init,
@@ -1300,12 +1304,15 @@ pub fn connect(
             if (test_park_gate) |gate| gate.awaitParking(io);
         }
 
-        // Push initial connected event
-        _ = eq.push(.{ .connected = {} });
+        // Queue the initial events through pushEvent: the callback task may
+        // already be parked on `event_seq`, and the reader may push
+        // concurrently, so these need the mutex and the wake-up like every
+        // other event.
+        client.pushEvent(.{ .connected = {} });
 
         // Push socket option warnings (non-fatal, performance impact)
         if (!client.tcp_nodelay_set) {
-            _ = eq.push(.{
+            client.pushEvent(.{
                 .err = .{
                     .err = events_mod.Error.TcpNoDelayFailed,
                     .msg = null,
@@ -1313,7 +1320,7 @@ pub fn connect(
             });
         }
         if (!client.tcp_rcvbuf_set and opts.tcp_rcvbuf > 0) {
-            _ = eq.push(.{
+            client.pushEvent(.{
                 .err = .{
                     .err = events_mod.Error.TcpRcvBufFailed,
                     .msg = null,
@@ -1336,13 +1343,17 @@ pub fn pushEvent(self: *Client, event: Event) void {
     self.event_queue_mutex.lock(self.io) catch return;
     defer self.event_queue_mutex.unlock(self.io);
 
-    if (self.event_queue) |q| {
-        _ = q.push(event);
-        // Wake the event task, which now parks on the eventcount instead of
-        // polling. Bump-after-push keeps it lost-wakeup-safe (the task snapshots
-        // the seq only after draining, then re-checks the queue before parking).
-        self.signalEvent();
-    }
+    if (self.event_queue) |q| self.enqueueEventLocked(q, event);
+}
+
+/// The one place that pushes onto the event queue. The caller holds
+/// `event_queue_mutex`, which keeps the queue's single-producer rule. Wakes the
+/// event task, which parks on the eventcount instead of polling.
+/// Bump-after-push keeps it lost-wakeup-safe (the task snapshots the seq only
+/// after draining, then re-checks the queue before parking).
+fn enqueueEventLocked(self: *Client, q: *SpscQueue(Event), event: Event) void {
+    _ = q.push(event);
+    self.signalEvent();
 }
 
 /// Callback task: drains event queue and dispatches to user handler.
@@ -3907,8 +3918,10 @@ pub fn deinit(self: *Client) void {
     const eq = self.event_queue;
     self.event_queue = null; // Signal callback_task to exit
     if (eq) |queue| {
-        // Push closed event so callback_task can dispatch final onClose
-        _ = queue.push(.{ .closed = {} });
+        // Push closed event so callback_task can dispatch final onClose.
+        // Not pushEvent: the queue is already detached, and detaching and
+        // this push are one critical section, so no producer follows it.
+        self.enqueueEventLocked(queue, .{ .closed = {} });
     }
     self.event_queue_mutex.unlock(self.io);
     if (self.callback_task_future) |*future| {
